@@ -5,6 +5,11 @@ const os = require('os');
 
 let _sessions = new Map(); // bakPath -> { dataDir, dbName, tables }
 
+function clampTail(text, maxChars) {
+  const s = String(text || '');
+  return s.length > maxChars ? s.slice(-maxChars) : s;
+}
+
 function getScriptPath() {
   const candidates = [
     path.join(process.resourcesPath || '', 'mssql', 'mssql-bak.ps1'),
@@ -49,6 +54,60 @@ function runSqlLocalDb(args) {
   return { status: r.status, stdout: r.stdout || '', stderr: r.stderr || '' };
 }
 
+// A 32-bit process on a 64-bit OS is redirected to SysWOW64. The bundled
+// SqlLocalDB.msi is x64, so use the native installer through Sysnative.
+function getMsiexecPath() {
+  const windir = process.env.WINDIR || 'C:\\Windows';
+  const isWow64 = !!(process.env.PROCESSOR_ARCHITEW6432 || (process.env.PROCESSOR_ARCHITECTURE && process.env.PROCESSOR_ARCHITECTURE !== 'x86'));
+  if (process.arch === 'ia32' && isWow64) {
+    const native = path.join(windir, 'Sysnative', 'msiexec.exe');
+    try { if (fs.existsSync(native)) return native; } catch (e) {}
+  }
+  const system = path.join(windir, 'System32', 'msiexec.exe');
+  try { if (fs.existsSync(system)) return system; } catch (e) {}
+  return 'msiexec.exe';
+}
+
+function windowsMajor() {
+  const m = /^(\d+)\./.exec(String(os.release() || ''));
+  return m ? Number(m[1]) : 0;
+}
+
+function readLogExcerpt(logPath, maxLines) {
+  const limit = maxLines || 60;
+  try {
+    const lines = fs.readFileSync(logPath, 'utf8').split(/\r?\n/);
+    const relevant = lines.filter((l) => /error|fatal|failed|1603|denied|already|higher version|missing|not found/i.test(l));
+    const picked = (relevant.length ? relevant : lines).slice(-limit);
+    return clampTail(picked.join('\n').trim(), 4000);
+  } catch (e) {
+    return '';
+  }
+}
+
+function formatInstallError(code, logPath, result) {
+  const parts = [];
+  const excerpt = readLogExcerpt(logPath);
+  if (excerpt) parts.push(excerpt);
+  const consoleText = [result && result.stderr, result && result.stdout]
+    .map((v) => String(v || '').trim())
+    .filter(Boolean)
+    .join('\n');
+  if (consoleText) parts.push(clampTail(consoleText, 1500));
+  return 'LocalDB install failed (code ' + code + '): log=' + logPath + '\n' +
+    (parts.length ? parts.join('\n') : 'No MSI log details were written.') +
+    '\nCheck: administrator rights, Windows Installer service, pending reboots, free disk space, and that SqlLocalDB.msi is complete.';
+}
+
+function msiSize(msi) {
+  try {
+    const st = fs.statSync(msi);
+    return st.isFile() ? st.size : 0;
+  } catch (e) {
+    return 0;
+  }
+}
+
 function runPowerShell(scriptPath, psArgs) {
   return new Promise((resolve, reject) => {
     const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath].concat(psArgs);
@@ -74,14 +133,58 @@ function runPowerShell(scriptPath, psArgs) {
 }
 
 async function ensureEngine() {
-  // check if already available
+  // 1) Instance already present: just start it. Never reinstall over a working
+  //    LocalDB installation — that was a common source of misleading 1603.
   const info = runSqlLocalDb(['info', 'MSSQLLocalDB']);
   if (info.status === 0) {
-    // ensure started
-    runSqlLocalDb(['start', 'MSSQLLocalDB']);
+    const started = runSqlLocalDb(['start', 'MSSQLLocalDB']);
+    if (started.status !== 0 && started.status !== -1) {
+      return {
+        ok: false,
+        error: 'LocalDB instance MSSQLLocalDB exists but could not be started: ' +
+          String(started.stderr || started.stdout || '').trim(),
+      };
+    }
     return { ok: true, already: true, installed: false };
   }
-  // find MSI
+
+  // 2) LocalDB itself is installed but the default instance is missing/stopped.
+  //    Create/start that instance instead of rerunning the x64 MSI.
+  const globalInfo = runSqlLocalDb(['info']);
+  if (globalInfo.status === 0) {
+    const created = runSqlLocalDb(['create', 'MSSQLLocalDB']);
+    const started = runSqlLocalDb(['start', 'MSSQLLocalDB']);
+    if (created.status !== 0 && started.status !== 0) {
+      const details = [created.stderr, created.stdout, started.stderr, started.stdout]
+        .map((v) => String(v || '').trim()).filter(Boolean).join(' ');
+      return {
+        ok: false,
+        error: 'SQL Server LocalDB is installed but the MSSQLLocalDB instance is unavailable. ' +
+          'Repair it with sqllocaldb before importing. Details: ' + details,
+      };
+    }
+    const verified = runSqlLocalDb(['info', 'MSSQLLocalDB']);
+    if (verified.status !== 0) {
+      return {
+        ok: false,
+        error: 'SQL Server LocalDB instance was created but is not available yet. ' +
+          String(verified.stderr || verified.stdout || '').trim(),
+      };
+    }
+    return { ok: true, already: false, installed: false, created: created.status === 0 };
+  }
+
+  // 3) Not installed. The bundled MSI is SQL Server 2022 (16.x): fail clearly
+  //    on older Windows instead of emitting a bare msiexec 1603.
+  if (windowsMajor() < 10) {
+    return {
+      ok: false,
+      error: 'This build bundles SQL Server 2022 LocalDB (16.x), which requires Windows 10/11 ' +
+        'or Windows Server 2016+. Install SQL Server Express LocalDB 2016 (13.x) or newer ' +
+        'that is compatible with this OS, then retry the import, or contact support.',
+    };
+  }
+
   const msiCandidates = [
     path.join(process.resourcesPath || '', 'mssql', 'SqlLocalDB.msi'),
     path.join(__dirname, 'resources', 'mssql', 'SqlLocalDB.msi'),
@@ -93,20 +196,47 @@ async function ensureEngine() {
   if (!msi) {
     return { ok: false, error: 'SqlLocalDB.msi not found. Please install SQL Server Express LocalDB manually.' };
   }
-  // run msiexec silently
-  const r = spawnSync('msiexec.exe', ['/i', msi, '/qn', '/norestart', 'IACCEPTSQLLOCALDBLICENSETERMS=YES'], {
-    windowsHide: true, timeout: 600000,
-  });
-  if (r.status !== 0) {
-    return { ok: false, error: 'LocalDB install failed (code ' + r.status + '): ' + (r.stderr || r.stdout || '') };
+  const size = msiSize(msi);
+  if (size < 32 * 1024 * 1024) {
+    return {
+      ok: false,
+      error: 'SqlLocalDB.msi is missing or incomplete (size=' + size + ' bytes; expected about 63 MB). ' +
+        'Reinstall ZMT PIECE and try again. File: ' + msi,
+    };
   }
-  // verify
+
+  // Verbose MSI log: 1603 used to arrive with an empty detail section.
+  const logPath = path.join(os.tmpdir(), 'zmt-localdb-install-' + Date.now().toString(36) + '.log');
+  const r = spawnSync(getMsiexecPath(), [
+    '/i', msi, '/qn', '/norestart', '/L*V', logPath, 'IACCEPTSQLLOCALDBLICENSETERMS=YES',
+  ], { windowsHide: true, encoding: 'utf8', timeout: 600000 });
+  if (r.status !== 0) {
+    return { ok: false, error: formatInstallError(r.status, logPath, r) };
+  }
+
+  const global2 = runSqlLocalDb(['info']);
+  if (global2.status !== 0) {
+    return {
+      ok: false,
+      error: 'LocalDB installed but sqllocaldb is not available: ' +
+        String(global2.stderr || global2.stdout || '').trim() + ' Log: ' + logPath,
+    };
+  }
+
+  let started2 = runSqlLocalDb(['start', 'MSSQLLocalDB']);
+  if (started2.status !== 0) {
+    const created2 = runSqlLocalDb(['create', 'MSSQLLocalDB']);
+    if (created2.status === 0) started2 = runSqlLocalDb(['start', 'MSSQLLocalDB']);
+  }
   const info2 = runSqlLocalDb(['info', 'MSSQLLocalDB']);
   if (info2.status !== 0) {
-    return { ok: false, error: 'LocalDB installed but instance not available: ' + (info2.stderr || '') };
+    return {
+      ok: false,
+      error: 'LocalDB installed but instance not available: ' +
+        String(info2.stderr || info2.stdout || '').trim() + ' Log: ' + logPath,
+    };
   }
-  runSqlLocalDb(['start', 'MSSQLLocalDB']);
-  return { ok: true, already: false, installed: true };
+  return { ok: true, already: false, installed: true, log: logPath };
 }
 
 async function detect(bakPath) {
@@ -201,4 +331,10 @@ module.exports = {
   readTable,
   dispose,
   getScriptPath,
+  // Diagnostic helpers are exported only so the verifier can prove that a
+  // bare 1603 can never again reach the UI without its MSI log excerpt.
+  getMsiexecPath,
+  windowsMajor,
+  readLogExcerpt,
+  formatInstallError,
 };

@@ -107,6 +107,39 @@ eq(sqlHints.length, 4, 'أربعة تعريفات لتلميح SQL');
 check(sqlHints.every((l) => !/initialis|تجهيز|初始化/.test(l)), 'لم يعد التلميح يقطع بفشل تجهيز المحرّك');
 check(sqlHints.every((l) => /details|تفاصيل|détail|详细/.test(l)), 'التلميح يحيل إلى تفاصيل الخطأ الفعلية');
 check(sqlHints.every((l) => /SqlLocalDB\.msi/.test(l)), 'نصيحة التثبيت احتُفظت كاحتمال لا كحكم مسبق');
+check(sqlHints.every((l) => /log|سجل|journal|日志/.test(l)), 'تلميح SQL يذكر مسار سجل MSI في اللغات الأربع');
+check(sqlHints.every((l) => /Windows Installer/.test(l)), 'تلميح SQL يذكر خدمة Windows Installer في اللغات الأربع');
+
+/* --------------------------------------------- 2b) LocalDB diagnostics ---- */
+section('2ب) تجهيز LocalDB وتشخيص 1603');
+const bakJs = read('mssql-bak.js');
+check(bakJs.indexOf('function getMsiexecPath') > 0, 'اختيار msiexec الصحيح موجود');
+check(bakJs.indexOf("'Sysnative', 'msiexec.exe'") > 0, 'Sysnative مستخدم عند ia32 على ويندوز 64');
+check(bakJs.indexOf('/L*V') > 0, 'سجل MSI مفصّل مُفعّل');
+check(bakJs.indexOf('zmt-localdb-install-') > 0, 'اسم سجل قابل للتتبع');
+check(bakJs.indexOf('function readLogExcerpt') > 0, 'استخراج مقطع من سجل MSI موجود');
+check(bakJs.indexOf('LocalDB install failed (code ') > 0, 'نص رمز فشل msiexec محفوظ');
+check(bakJs.indexOf("runSqlLocalDb(['info'])") > 0, 'فحص تثبيت LocalDB قبل إعادة تشغيل MSI');
+check(bakJs.indexOf("runSqlLocalDb(['create', 'MSSQLLocalDB'])") > 0, 'إنشاء المثيل عند غيابه بدل إعادة التثبيت');
+check(bakJs.indexOf('windowsMajor() < 10') > 0, 'حاجز إصدار Windows قبل تثبيت LocalDB 2022');
+check(bakJs.indexOf('expected about 63 MB') > 0, 'كشف ملف MSI الناقص قبل تشغيله');
+
+const MssqlBak = require(path.join(base, 'mssql-bak.js'));
+eq(typeof MssqlBak.getMsiexecPath, 'function', 'مساعد msiexec قابل للاستدعاء');
+check(/msiexec\.exe/i.test(MssqlBak.getMsiexecPath()), 'مساعد msiexec يُرجع مساراً قابلاً للتنفيذ');
+const tempLog = path.join(os.tmpdir(), 'zmt-bak-verify-' + process.pid + '.log');
+fs.writeFileSync(tempLog, [
+  'ordinary line',
+  'MSI (s) (80:AC): Product: Microsoft SQL Server 2022 LocalDB -- Installation failed with error code 1603.',
+  'another ordinary line',
+].join('\n'));
+const excerpt = MssqlBak.readLogExcerpt(tempLog);
+check(excerpt.indexOf('1603') >= 0, 'مقطع السجل يحتفظ بسطر 1603');
+const installMsg = MssqlBak.formatInstallError(1603, tempLog, { stdout: '', stderr: 'console detail' });
+check(installMsg.indexOf('code 1603') >= 0 && installMsg.indexOf(tempLog) >= 0,
+  'رسالة الفشل تحمل الرقم ومسار السجل');
+check(installMsg.indexOf('console detail') >= 0, 'رسالة الفشل تحتفظ بمخرج msiexec');
+try { fs.unlinkSync(tempLog); } catch (e) {}
 
 /* ------------------------------------------------ 3) PowerShell self-test */
 if (process.platform === 'win32') {
