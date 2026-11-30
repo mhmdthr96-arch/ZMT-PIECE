@@ -15,8 +15,16 @@ const CloudService = (() => {
   const BUCKET = 'zmt-backups';
   let _syncTimer = null;
   let _commandTimer = null;
+  let _silentImportTimer = null;
+  let _silentBootTimer = null;
+  let _silentSyncPromise = null;
   let _lastSyncHash = '';
   let _tokenFailReason = '';
+  // Pending silent-import conflicts. A small in-app notice (never alert/confirm)
+  // offers the three explicit choices; the record is discarded once chosen.
+  const _conflicts = {};
+  const _undos = {};
+  let _noticeSeq = 0;
   const COMMAND_POLL_MS = 12000;
   // A store that has never received a website command has no commands.json, and
   // asking for it every 12 s spams the console with HTTP 400s ("Failed to load
@@ -46,6 +54,20 @@ const CloudService = (() => {
   const CLOUD_RAW_PART_BUDGET = 30 * 1024 * 1024;   // raw JSON per part (~8MB gzip)
   const UPLOAD_TIMEOUT_MS = 180000;                  // full backup / parts / manifest
   const INV_UPLOAD_TIMEOUT_MS = 120000;              // inventory view object
+  // Silent import polls independently of the upload timer. Website commands keep
+  // their 12s channel; a full-backup revision check every minute is enough and
+  // never downloads/parses the whole backup unless the revision really moved.
+  const SILENT_IMPORT_MS = 60000;
+  const SILENT_IMPORT_BOOT_DELAY_MS = 9000;
+  const REVISION_TIMEOUT_MS = 20000;
+  // Exactly two compressed cloud versions are kept:
+  //   <code>/<code>_backup.json            (active — manifest or single gzip)
+  //   <code>/<code>_backup_previous.json   (previous — replaced on every change)
+  // Partitions use the same two prefixes so the footprint never accumulates.
+  const CLOUD_REV_KEY = 'zmt_cloud_rev';
+  const CLOUD_HASH_KEY = 'zmt_cloud_synced_hash';
+  const CLOUD_LOCAL_REV_KEY = 'zmt_cloud_synced_local_rev';
+  const SILENT_IMPORT_KEY = 'zmt_cloud_silent_import';
 
   function _estimateChunkBytes(item) {
     let n = 48;
@@ -587,6 +609,23 @@ const CloudService = (() => {
     return `${code}/${code}_backup.json`;
   }
 
+  // The rollback slot uses a fixed name — it is always overwritten, never
+  // accumulated. Keeping the same folder preserves the store's RLS scope.
+  function getPreviousBackupPath() {
+    return getBackupPath().replace(/_backup\.json$/, '_backup_previous.json');
+  }
+
+  function _partPrefix(path) {
+    return String(path || '').replace(/_backup\.json$/, '_backup_part');
+  }
+
+  function _previousPartPrefix(path) {
+    return String(path || '').replace(/_backup_previous\.json$/, '_backup_previous_part');
+  }
+
+  function _pathDir(path) { return String(path || '').split('/').slice(0, -1).join('/'); }
+  function _pathName(path) { return String(path || '').split('/').pop() || ''; }
+
   // Inventory-only object (products, no orders/returns). Every network member may
   // read it (see the storage SELECT RLS policy's `%_inventory.json` branch) so a
   // branch can see sibling / main-store stock without exposing others' backups.
@@ -646,7 +685,14 @@ const CloudService = (() => {
     return !!getStoreCode();
   }
 
-  const _EXCLUDE_KEYS = ['zmt_auth_user', 'zmt_store_code', 'zmt_store_type', 'zmt_parent_code', 'zmt_cloud_autosync', 'zmt_cloud_autosync_interval', 'zmt_cloud_last_sync'];
+  const _EXCLUDE_KEYS = [
+    'zmt_auth_user', 'zmt_store_code', 'zmt_store_type', 'zmt_parent_code',
+    'zmt_store_password', 'zmt_cloud_token', 'zmt_cloud_autosync',
+    'zmt_cloud_autosync_interval', 'zmt_cloud_last_sync',
+    CLOUD_REV_KEY, CLOUD_HASH_KEY, CLOUD_LOCAL_REV_KEY, SILENT_IMPORT_KEY,
+    'zmt_local_rev', 'zmt_lan_role', 'zmt_cloud_silent_status', 'zmt_cloud_silent_last',
+    'zmt_cloud_silent_detail',
+  ];
 
   function collectAllData() {
     const sid = getStoreCode();
@@ -749,6 +795,100 @@ const CloudService = (() => {
     } catch { return ''; }
   }
 
+  // ===== SILENT IMPORT / ROLLBACK HELPERS =====
+
+  function _currentLocalRev() {
+    try { return parseInt(localStorage.getItem('zmt_local_rev') || '0', 10) || 0; } catch (e) { return 0; }
+  }
+
+  function isSilentImportEnabled() {
+    try { return localStorage.getItem(SILENT_IMPORT_KEY) !== '0'; } catch (e) { return true; }
+  }
+
+  function setSilentImportEnabled(enabled) {
+    try { localStorage.setItem(SILENT_IMPORT_KEY, enabled ? '1' : '0'); } catch (e) {}
+    if (enabled) startSilentImport(); else stopSilentImport();
+    return !!enabled;
+  }
+
+  function _setSilentStatus(status, extra) {
+    try {
+      localStorage.setItem('zmt_cloud_silent_status', String(status || ''));
+      localStorage.setItem('zmt_cloud_silent_last', new Date().toISOString());
+      if (extra) localStorage.setItem('zmt_cloud_silent_detail', String(extra));
+      window.dispatchEvent(new CustomEvent('zmt:cloud-silent-status', {
+        detail: { status: String(status || ''), extra: extra || '' },
+      }));
+    } catch (e) { /* status is cosmetic */ }
+  }
+
+  function _emitCloudNotice(kind, message, opts) {
+    try {
+      const o = opts || {};
+      window.dispatchEvent(new CustomEvent('zmt:cloud-notice', {
+        detail: {
+          id: 'zmt-cloud-' + (++_noticeSeq),
+          kind: String(kind || 'info'),
+          message: String(message || ''),
+          undoToken: o.undoToken || '',
+          conflictToken: o.conflictToken || '',
+        },
+      }));
+    } catch (e) { /* a missing UI listener must never break the sync */ }
+  }
+
+  function _setBaseline(rev, hash) {
+    try {
+      if (rev) localStorage.setItem(CLOUD_REV_KEY, String(rev));
+      if (hash) localStorage.setItem(CLOUD_HASH_KEY, String(hash));
+      localStorage.setItem(CLOUD_LOCAL_REV_KEY, String(_currentLocalRev()));
+    } catch (e) {}
+    if (hash) _lastSyncHash = String(hash);
+  }
+
+  // Pure decision helper (also used by the offline regression harness):
+  // a remote revision change is safe only when this device has not changed its
+  // own data since the last acknowledged baseline. Missing baseline on a fresh
+  // install treats a non-empty local store as changed — never overwrite it.
+  function _localChangedSinceBaseline(storedRev, rev, baselineHash, localHash, hasLocalRows) {
+    if (!rev || rev === storedRev) return false;
+    if (!baselineHash) return !!hasLocalRows;
+    return String(baselineHash) !== String(localHash);
+  }
+
+  async function _assertGzipBlob(blob) {
+    if (!blob || (typeof blob.size === 'number' && blob.size < 2)) {
+      throw new Error('نسخة السحابة فارغة أو تالفة');
+    }
+    try {
+      const head = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
+      if (head[0] !== 0x1f || head[1] !== 0x8b) throw new Error('bad gzip magic');
+    } catch (e) {
+      if (e && String(e.message).indexOf('bad gzip') >= 0) throw e;
+      // Older Blob implementations without slice().arrayBuffer(): let the
+      // parser decide instead of rejecting a valid backup.
+    }
+  }
+
+  function _validateBackupIdentity(backup) {
+    if (!backup || !backup.data || typeof backup.data !== 'object') {
+      throw new Error('نسخة السحابة غير صالحة');
+    }
+    const code = String(getStoreCode() || '');
+    const remoteCode = String(backup.storeCode || '');
+    if (code && remoteCode && remoteCode !== code) {
+      throw new Error('هذه النسخة الاحتياطية تخص متجراً آخر');
+    }
+    if (getStoreType() === 'branch') {
+      const parent = String(getParentCode() || '');
+      const remoteParent = String(backup.parentCode || '');
+      if (parent && remoteParent && remoteParent !== parent) {
+        throw new Error('هذه النسخة الاحتياطية تخص فرعاً آخر');
+      }
+    }
+    return backup;
+  }
+
   async function ensureBucket() {
     const supabase = getClient();
     if (!supabase) throw new Error('Supabase غير متصل');
@@ -796,15 +936,22 @@ const CloudService = (() => {
   // manual AND scheduled backups working without asking for the password.
   async function uploadBackup(data, options) {
     if (_isIsolatedCompany()) return { success: true, skipped: true, reason: 'company_profile' };
+    // Silent import must never interleave with an upload — otherwise it could
+    // import a snapshot that this very upload is about to replace.
+    window.__zmtCloudUploading = true;
     try {
-      return await _uploadBackupOnce(data, options);
-    } catch (e) {
-      const msg = (e && e.message) ? e.message : String(e);
-      if (_isAuthError(msg)) {
-        _clearCloudToken();
+      try {
         return await _uploadBackupOnce(data, options);
+      } catch (e) {
+        const msg = (e && e.message) ? e.message : String(e);
+        if (_isAuthError(msg)) {
+          _clearCloudToken();
+          return await _uploadBackupOnce(data, options);
+        }
+        throw e;
       }
-      throw e;
+    } finally {
+      window.__zmtCloudUploading = false;
     }
   }
 
@@ -891,6 +1038,23 @@ const CloudService = (() => {
       console.warn('[Cloud] final applyRemoteCommands skipped:', e.message);
     }
 
+    // Keep exactly two gzip versions. On a REAL change (not an idle forced
+    // re-upload), copy the current active object into the fixed previous slot
+    // before the new payload replaces it. Failure here is non-fatal: the active
+    // backup still uploads, and the local cache/download fallback is retried on
+    // the next change.
+    let persistedHash = '';
+    try { persistedHash = localStorage.getItem(CLOUD_HASH_KEY) || ''; } catch (e) {}
+    const shouldRotate = !!hash && hash !== _lastSyncHash && hash !== persistedHash;
+    if (shouldRotate) {
+      try {
+        const rotated = await _rotatePrevious(path);
+        if (rotated && rotated.rotated) console.log('[Cloud] previous gzip version saved');
+      } catch (e) {
+        console.warn('[Cloud] previous-version rotation skipped:', e.message);
+      }
+    }
+
     // Backups are gzip-compressed to keep the free Supabase tier under quota.
     // Huge datasets are transparently split into a fixed set of overwritten-in-
     // place parts (manifest + `*_backup_partK.json`) so a full store never breaks
@@ -925,6 +1089,13 @@ const CloudService = (() => {
     }
 
     _lastSyncHash = hash;
+    // Server-side revision + local baseline: the silent importer can now tell
+    // "website changed the file" from "this desktop wrote the file itself".
+    let serverRev = '';
+    try {
+      serverRev = await withTimeout(_fetchBackupRevision(path), REVISION_TIMEOUT_MS, 'انتهت مهلة قراءة مراجعة السحابة');
+    } catch (e) { /* baseline still works with the hash */ }
+    _setBaseline(serverRev, hash);
     localStorage.setItem('zmt_cloud_last_sync', new Date().toISOString());
 
     // Online license/clock verification (throttled, never blocks). A revoked key
@@ -1576,8 +1747,13 @@ const CloudService = (() => {
   function startAutoSync(intervalMs) {
     if (_isIsolatedCompany()) return;
     const ms = intervalMs || 120000;
+    // Login also calls this function, so starting the silent import here (in
+    // addition to the boot hook) guarantees a device connected mid-session is
+    // covered. The timer is idempotent and respects the user's toggle.
+    if (isSilentImportEnabled()) startSilentImport();
     if (_syncTimer) { clearInterval(_syncTimer); _syncTimer = null; }
     _syncTimer = setInterval(async () => {
+      if (window.__zmtCloudImporting || window.__zmtCloudUploading) return;
       if (!isCloudConnected() || !hasData()) return;
       try {
         await uploadBackup();
@@ -1621,6 +1797,7 @@ const CloudService = (() => {
 
   function triggerSync() {
     if (_isIsolatedCompany()) return;
+    if (window.__zmtCloudImporting || window.__zmtCloudUploading) return;
     if (_syncTimer) return;
     if (!isCloudConnected() || !hasData()) return;
     clearTimeout(window._zmt_syncDebounce);
@@ -1652,12 +1829,12 @@ const CloudService = (() => {
   //     parts 0..N-1 must all go (keepParts = 0),
   //   - a store that shrank from N parts to M parts: parts M..N-1 must go.
   // Best-effort: never throws, never blocks the upload path.
-  async function _gcStaleParts(path, keepParts) {
+  async function _gcStaleParts(path, keepParts, prefixOverride) {
     try {
       const supabase = getClient();
       if (!supabase) return;
-      const dir = path.split('/').slice(0, -1).join('/');
-      const prefix = path.split('/').pop().replace(/_backup\.json$/, '_backup_part');
+      const dir = _pathDir(path);
+      const prefix = prefixOverride || _partPrefix(path);
       const { data: files } = await supabase.storage.from(BUCKET).list(dir);
       for (const f of (files || [])) {
         const m = f && f.name ? f.name.match(/^(.+_backup_part)(\d+)\.json$/) : null;
@@ -1779,30 +1956,53 @@ const CloudService = (() => {
   // Download a backup path, transparently reassembling a partitioned backup
   // (manifest + `*_backup_partK.json`) back into the exact shape a single-file
   // backup would have (products/invoices concatenated over the parts).
-  async function _readBackupFile(path) {
+  async function _readBackupFile(path, options) {
+    const opts = options || {};
     const blob = await _downloadFresh(path);
-    if (!blob) return null;
+    if (!blob) {
+      if (opts.strict) throw new Error('لم يتم العثور على نسخة السحابة');
+      return null;
+    }
+    if (opts.strict) await _assertGzipBlob(blob);
     const parsed = await window._zmtParseBlob(blob);
-    if (!parsed || parsed.partitioned !== true) return parsed;
+    if (!parsed || (parsed.partitioned !== true && !parsed.data)) {
+      throw new Error('نسخة السحابة غير صالحة');
+    }
+    if (parsed.partitioned !== true) return parsed;
 
     const parts = Math.max(1, parseInt(parsed.parts, 10) || 1);
-    const basePath = path.replace(/_backup\.json$/, '_backup_part');
+    const basePath = opts.previous ? _previousPartPrefix(path) : _partPrefix(path);
     let products = [];
     let invoices = [];
     let base = null;
     for (let k = 0; k < parts; k++) {
       let partBlob = null;
       try { partBlob = await _downloadFresh(basePath + k + '.json'); } catch (e) { partBlob = null; }
-      if (!partBlob) continue;
+      if (!partBlob) {
+        if (opts.strict) throw new Error('جزء النسخة الاحتياطية مفقود: ' + k);
+        continue;
+      }
       let part = null;
-      try { part = await window._zmtParseBlob(partBlob); } catch (e) { part = null; }
-      if (!part || !part.data) continue;
+      try {
+        if (opts.strict) await _assertGzipBlob(partBlob);
+        part = await window._zmtParseBlob(partBlob);
+      } catch (e) {
+        if (opts.strict) throw new Error('جزء النسخة الاحتياطية تالف: ' + k);
+        part = null;
+      }
+      if (!part || !part.data) {
+        if (opts.strict) throw new Error('جزء النسخة الاحتياطية فارغ: ' + k);
+        continue;
+      }
       if (!base) base = part;
       const zdb = part.data.zmt_db || {};
       if (Array.isArray(zdb.products)) products = products.concat(zdb.products);
       if (Array.isArray(zdb.invoices)) invoices = invoices.concat(zdb.invoices);
     }
-    if (!base) return null;
+    if (!base) {
+      if (opts.strict) throw new Error('أجزاء النسخة الاحتياطية غير مكتملة');
+      return null;
+    }
     const mergedData = Object.assign({}, base.data);
     if (base.data && base.data.zmt_db) {
       mergedData.zmt_db = Object.assign({}, base.data.zmt_db, { products, invoices });
@@ -1812,6 +2012,395 @@ const CloudService = (() => {
       parts,
       data: mergedData,
     });
+  }
+
+  // ===== TWO-VERSION GZIP ROLLBACK + SILENT IMPORT =====
+
+  async function _uploadBlobToPath(blob, path) {
+    await _assertGzipBlob(blob);
+    const supabase = getClient();
+    if (!supabase) throw new Error('Supabase غير متصل');
+    const { error } = await withTimeout(
+      supabase.storage.from(BUCKET).upload(path, blob, {
+        contentType: 'application/gzip',
+        upsert: true,
+        cacheControl: 'no-cache',
+      }),
+      UPLOAD_TIMEOUT_MS,
+      'انتهت مهلة حفظ نسخة السحابة'
+    );
+    if (error) throw error;
+  }
+
+  async function _fetchBackupRevision(path) {
+    const supabase = getClient();
+    if (!supabase) return '';
+    const dir = _pathDir(path);
+    const name = _pathName(path);
+    const list = async (args) => {
+      const r = await withTimeout(
+        supabase.storage.from(BUCKET).list(dir, args),
+        REVISION_TIMEOUT_MS,
+        'انتهت مهلة قراءة مراجعة السحابة'
+      );
+      return r && r.data ? r.data : [];
+    };
+    let files = [];
+    try { files = await list({ search: name, limit: 100 }); } catch (e) { files = []; }
+    let file = files.find(f => f && f.name === name);
+    if (!file) {
+      try { files = await list({ limit: 200 }); } catch (e) { files = []; }
+      file = files.find(f => f && f.name === name);
+    }
+    if (!file) return '';
+    return String(file.updated_at || file.last_modified || file.created_at || '');
+  }
+
+  function _safeCacheToken(code) {
+    return String(code || '').replace(/[^0-9A-Za-z_-]/g, '') || 'store';
+  }
+
+  async function _cacheFilePath() {
+    const api = _bridge();
+    if (!api || typeof api.getAppDataPath !== 'function') return '';
+    try {
+      const root = await api.getAppDataPath();
+      if (!root) return '';
+      return String(root).replace(/[\\/]+$/, '') + '/zmt-cloud-versions/' +
+        _safeCacheToken(getStoreCode()) + '_backup_previous.gz';
+    } catch (e) { return ''; }
+  }
+
+  function _base64ToBytes(value) {
+    const raw = String(value || '');
+    try {
+      const bin = atob(raw);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    } catch (e) {
+      if (typeof Buffer !== 'undefined') return new Uint8Array(Buffer.from(raw, 'base64'));
+      throw e;
+    }
+  }
+
+  async function _writeCacheBlob(blob) {
+    const file = await _cacheFilePath();
+    if (!file || !blob) return false;
+    try {
+      const api = _bridge();
+      if (!api || typeof api.writeFileBinary !== 'function') return false;
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      const res = await api.writeFileBinary(file, _bytesToBase64(bytes));
+      return !!(res && res.success);
+    } catch (e) { return false; }
+  }
+
+  async function _readCacheBlob() {
+    const file = await _cacheFilePath();
+    if (!file) return null;
+    try {
+      const api = _bridge();
+      if (!api || typeof api.readFileBuffer !== 'function') return null;
+      const res = await api.readFileBuffer(file);
+      if (!res || !res.success || !res.data) return null;
+      const blob = new Blob([_base64ToBytes(res.data)], { type: 'application/gzip' });
+      await _assertGzipBlob(blob);
+      return blob;
+    } catch (e) { return null; }
+  }
+
+  // Copy the CURRENT active gzip object into the fixed previous slot before the
+  // active path is overwritten. Partitioned backups are copied part-by-part (no
+  // re-compression of huge stores); a single-file backup is copied verbatim. If
+  // the network is unavailable, the last cached gzip payload is the fallback.
+  async function _rotatePrevious(path) {
+    const previousPath = String(path || '').replace(/_backup\.json$/, '_backup_previous.json');
+    if (!previousPath || previousPath === path) return { rotated: false, reason: 'invalid_path' };
+    const prevPartsPrefix = _previousPartPrefix(previousPath);
+
+    let activeBlob = null;
+    try { activeBlob = await _downloadFresh(path); } catch (e) { activeBlob = null; }
+    if (activeBlob) {
+      await _assertGzipBlob(activeBlob);
+      const meta = await window._zmtParseBlob(activeBlob);
+      if (meta && meta.partitioned === true) {
+        const parts = Math.max(1, parseInt(meta.parts, 10) || 1);
+        const activePrefix = _partPrefix(path);
+        for (let k = 0; k < parts; k++) {
+          const partBlob = await _downloadFresh(activePrefix + k + '.json');
+          if (!partBlob) throw new Error('جزء النسخة الحالية مفقود: ' + k);
+          await _uploadBlobToPath(partBlob, prevPartsPrefix + k + '.json');
+        }
+        // Manifest last: the previous slot is never half-readable.
+        await _uploadBlobToPath(activeBlob, previousPath);
+        await _gcStaleParts(previousPath, parts, prevPartsPrefix);
+      } else {
+        await _uploadBlobToPath(activeBlob, previousPath);
+        await _gcStaleParts(previousPath, 0, prevPartsPrefix);
+      }
+      // Keep a local gzip copy too: a later rotation can still save the previous
+      // version even when the cloud object is briefly unreachable.
+      try {
+        let cacheBlob = activeBlob;
+        if (meta && meta.partitioned === true) {
+          const full = await _readBackupFile(path, { strict: true });
+          if (full) cacheBlob = await _gzipBlob(full);
+        }
+        await _writeCacheBlob(cacheBlob);
+      } catch (e) { /* cache is a fallback only */ }
+      return { rotated: true, source: 'active', path: previousPath };
+    }
+
+    const cached = await _readCacheBlob();
+    if (cached) {
+      await _uploadBlobToPath(cached, previousPath);
+      await _gcStaleParts(previousPath, 0, prevPartsPrefix);
+      return { rotated: true, source: 'cache', path: previousPath };
+    }
+    return { rotated: false, reason: 'no_active', path: previousPath };
+  }
+
+  // Translate a cloud backup into the exact shape DB.importAll() expects. Used
+  // by BOTH the manual restore button and the silent importer so they can never
+  // diverge and drop a dataset.
+  function _backupToDbPayload(backup) {
+    const data = (backup && backup.data) || {};
+    const dbData = data.zmt_db || {};
+    const merged = {};
+    if (dbData.products) merged.products = dbData.products;
+    if (dbData.invoices) merged.invoices = dbData.invoices;
+    if (dbData.orders) merged.orders = dbData.orders;
+    if (dbData.nextBarcode) merged.meta = { ...(merged.meta || {}), nextBarcode: dbData.nextBarcode };
+    if (dbData.nextInvoiceCounter) merged.meta = { ...(merged.meta || {}), nextInvoiceCounter: dbData.nextInvoiceCounter };
+    if (dbData.nextPaymentCounter) merged.meta = { ...(merged.meta || {}), nextPaymentCounter: dbData.nextPaymentCounter };
+    const direct = {
+      products: 'products', invoices: 'invoices', orders: 'orders', payments: 'payments',
+      customers: 'customers', suppliers: 'suppliers', discounts: 'discounts',
+      returns: 'returns', transfers: 'transfers', supplierReturns: 'supplierReturns',
+      routeDocs: 'routeDocs', companies: 'companies', employees: 'employees',
+      attendance: 'attendance',
+    };
+    const zmt = {
+      zmt_customers: 'customers', zmt_suppliers: 'suppliers', zmt_payments: 'payments',
+      zmt_returns: 'returns', zmt_supplierReturns: 'supplierReturns', zmt_transfers: 'transfers',
+      zmt_discounts: 'discounts', zmt_orders: 'orders', zmt_companies: 'companies',
+      zmt_employees: 'employees', zmt_attendance: 'attendance', zmt_routeDocs: 'routeDocs',
+    };
+    Object.keys(direct).forEach(k => { if (data[k]) merged[direct[k]] = data[k]; });
+    Object.keys(zmt).forEach(k => { if (data[k]) merged[zmt[k]] = data[k]; });
+    if (data.meta) merged.meta = { ...(merged.meta || {}), ...data.meta };
+    return merged;
+  }
+
+  const _IMPORT_SETTINGS_SKIP = [
+    'zmt_db', 'zmt_customers', 'zmt_suppliers', 'zmt_payments', 'zmt_returns',
+    'zmt_transfers', 'zmt_discounts', 'zmt_orders', 'zmt_companies',
+    'zmt_employees', 'zmt_attendance', 'zmt_supplierReturns', 'zmt_routeDocs',
+    'zmt_audit_logs',
+  ].concat(_EXCLUDE_KEYS);
+
+  function _applyBackupSettings(backup) {
+    const data = (backup && backup.data) || {};
+    Object.keys(data).forEach(key => {
+      if (key.indexOf('zmt_') !== 0 || _IMPORT_SETTINGS_SKIP.indexOf(key) !== -1) return;
+      const value = data[key];
+      try {
+        localStorage.setItem(key, typeof value === 'string' ? value : JSON.stringify(value));
+      } catch (e) { /* non-fatal setting */ }
+    });
+  }
+
+  async function _applyBackup(backup, opts) {
+    if (typeof DB === 'undefined' || !DB || typeof DB.importAll !== 'function') throw new Error('قاعدة البيانات غير جاهزة');
+    if (typeof DB.waitForReady === 'function') await DB.waitForReady();
+    const payload = _backupToDbPayload(backup);
+    // DB.importAll() ends with _triggerCloudSync(). Suppress that one echo so a
+    // downloaded version is never immediately re-uploaded as "local" data.
+    window.__zmtCloudImporting = true;
+    try {
+      await DB.importAll(payload, opts || { mergeNewer: true });
+      _applyBackupSettings(backup);
+    } finally {
+      window.__zmtCloudImporting = false;
+    }
+  }
+
+  function _noticeText(key, fallback) {
+    try {
+      const v = (typeof window.t === 'function') ? window.t(key) : '';
+      return v || fallback;
+    } catch (e) { return fallback; }
+  }
+
+  function _rememberUndo(snapshot, rev) {
+    const token = 'undo-' + (++_noticeSeq) + '-' + Date.now().toString(36);
+    _undos[token] = { snapshot, rev, ts: Date.now() };
+    const ids = Object.keys(_undos);
+    while (ids.length > 3) { delete _undos[ids.shift()]; }
+    return token;
+  }
+
+  async function undoSilentImport(token) {
+    const rec = token && _undos[token];
+    if (!rec) return { success: false, reason: 'expired' };
+    delete _undos[token];
+    try {
+      await _applyBackup({ data: rec.snapshot, storeCode: getStoreCode() }, { mergeNewer: false });
+      _setBaseline(rec.rev, dataHash(collectAllData()));
+      _setSilentStatus('undone');
+      _emitCloudNotice('success', _noticeText('connection.silentUndone', 'تم التراجع عن الاستيراد.'));
+      return { success: true };
+    } catch (e) {
+      _emitCloudNotice('error', e.message);
+      return { success: false, error: e.message };
+    }
+  }
+
+  async function restorePreviousBackup() {
+    if (_isIsolatedCompany()) return { success: false, skipped: true, reason: 'company_profile' };
+    if (isLanSubDevice()) return { success: false, skipped: true, reason: 'lan_sub' };
+    await requireCloudToken();
+    const activePath = getBackupPath();
+    const previousPath = getPreviousBackupPath();
+    let backup = null;
+    try {
+      backup = await _readBackupFile(previousPath, { strict: true, previous: true });
+    } catch (e) {
+      const cached = await _readCacheBlob();
+      if (!cached) throw e;
+      backup = await window._zmtParseBlob(cached);
+      if (!backup || !backup.data) throw e;
+    }
+    if (!backup) throw new Error('لا توجد نسخة سابقة في السحابة');
+    _validateBackupIdentity(backup);
+
+    const snapshot = collectAllData();
+    await _applyBackup(backup, { mergeNewer: false });
+    let rev = '';
+    try { rev = await _fetchBackupRevision(activePath); } catch (e) {}
+    _setBaseline(rev, dataHash(collectAllData()));
+    const undoToken = _rememberUndo(snapshot, rev);
+    _setSilentStatus('previous_restored', previousPath);
+    _emitCloudNotice('success', _noticeText('connection.previousRestored', 'تمت استعادة النسخة السابقة.'), { undoToken });
+    return { success: true, path: previousPath, undoToken };
+  }
+
+  async function resolveCloudConflict(action, token) {
+    const rec = token && _conflicts[token];
+    if (!rec) return { success: false, reason: 'expired' };
+    delete _conflicts[token];
+    const choice = String(action || '');
+    try {
+      if (choice === 'keep') {
+        _setBaseline(rec.rev, rec.localHash);
+        _setSilentStatus('kept_local');
+        _emitCloudNotice('info', _noticeText('connection.conflictKept', 'تم الإبقاء على البيانات الحالية.'));
+        return { success: true, action: 'keep' };
+      }
+      if (choice === 'import' || choice === 'previous') {
+        const snapshot = rec.snapshot;
+        const backup = choice === 'previous' ? await _readBackupFile(getPreviousBackupPath(), { strict: true, previous: true }) : rec.backup;
+        if (!backup) throw new Error('لا توجد نسخة سابقة في السحابة');
+        _validateBackupIdentity(backup);
+        await _applyBackup(backup, { mergeNewer: false });
+        _setBaseline(rec.rev, dataHash(collectAllData()));
+        const undoToken = _rememberUndo(snapshot, rec.rev);
+        _setSilentStatus(choice === 'previous' ? 'previous_restored' : 'imported');
+        _emitCloudNotice('success',
+          _noticeText(choice === 'previous' ? 'connection.previousRestored' : 'connection.silentImported',
+            choice === 'previous' ? 'تمت استعادة النسخة السابقة.' : 'تم استيراد نسخة السحابة.'),
+          { undoToken });
+        return { success: true, action: choice, undoToken };
+      }
+      return { success: false, reason: 'unknown_action' };
+    } catch (e) {
+      _emitCloudNotice('error', e.message);
+      return { success: false, error: e.message };
+    }
+  }
+
+  // One in-flight check only. Online events, the boot hook and the interval can
+  // all fire together without stacking downloads or DB imports.
+  // Called after an explicit manual restore so the next silent check does not
+  // mistake "we just wrote the cloud data locally" for a local/cloud conflict.
+  async function markCloudBaseline(path) {
+    let rev = '';
+    try { rev = await _fetchBackupRevision(path || getBackupPath()); } catch (e) {}
+    _setBaseline(rev, dataHash(collectAllData()));
+    return { rev, hash: dataHash(collectAllData()) };
+  }
+
+  async function silentSync(options) {
+    if (_isIsolatedCompany()) return { skipped: true, reason: 'company_profile' };
+    if (isLanSubDevice()) return { skipped: true, reason: 'lan_sub' };
+    if (!isCloudConnected()) return { skipped: true, reason: 'offline' };
+    if (!isSilentImportEnabled() && !(options && options.force)) return { skipped: true, reason: 'disabled' };
+    if (_silentSyncPromise) return _silentSyncPromise;
+    if (window.__zmtCloudUploading) return { skipped: true, reason: 'uploading' };
+
+    _silentSyncPromise = (async () => {
+      try {
+        const path = getBackupPath();
+        const rev = await _fetchBackupRevision(path);
+        if (!rev) return { skipped: true, reason: 'no_revision' };
+        let storedRev = '';
+        let baselineHash = '';
+        try {
+          storedRev = localStorage.getItem(CLOUD_REV_KEY) || '';
+          baselineHash = localStorage.getItem(CLOUD_HASH_KEY) || '';
+        } catch (e) {}
+        if (rev === storedRev) return { skipped: true, reason: 'unchanged' };
+
+        const backup = _validateBackupIdentity(await _readBackupFile(path, { strict: true }));
+        const summary = (DB && typeof DB.getSummary === 'function') ? DB.getSummary() : null;
+        const hasLocalRows = !!(summary && (summary.products || summary.invoices || summary.customers || summary.suppliers || summary.orders));
+        const localHash = dataHash(collectAllData());
+        const baselineLocalRev = (() => { try { return parseInt(localStorage.getItem(CLOUD_LOCAL_REV_KEY) || '0', 10) || 0; } catch (e) { return 0; } })();
+        const localChanged = (baselineLocalRev && baselineLocalRev !== _currentLocalRev()) ||
+          _localChangedSinceBaseline(storedRev, rev, baselineHash, localHash, hasLocalRows);
+
+        if (localChanged) {
+          // Option B: the cloud is newer BUT this device also changed — never
+          // overwrite local. Show a compact, non-blocking three-way notice.
+          const token = 'conflict-' + (++_noticeSeq) + '-' + Date.now().toString(36);
+          _conflicts[token] = { rev, backup, localHash, snapshot: collectAllData(), ts: Date.now() };
+          const ids = Object.keys(_conflicts);
+          while (ids.length > 3) { delete _conflicts[ids.shift()]; }
+          _setSilentStatus('conflict', rev);
+          _emitCloudNotice('conflict',
+            _noticeText('connection.silentConflict', 'السحابة تحتوي على نسخة أحدث وهذا الجهاز به تغييرات لم تُرفع.'),
+            { conflictToken: token });
+          return { conflict: true, token };
+        }
+
+        const snapshot = collectAllData();
+        await _applyBackup(backup, { mergeNewer: true });
+        _setBaseline(rev, dataHash(collectAllData()));
+        const undoToken = _rememberUndo(snapshot, rev);
+        _setSilentStatus('imported', rev);
+        _emitCloudNotice('success', _noticeText('connection.silentImported', 'تم تحديث البيانات من السحابة.'), { undoToken });
+        return { imported: true, rev, undoToken };
+      } catch (e) {
+        _setSilentStatus('error', (e && e.message) || String(e));
+        console.warn('[Cloud] silent import skipped:', e.message);
+        return { skipped: true, reason: 'error', error: (e && e.message) || String(e) };
+      }
+    })();
+    try { return await _silentSyncPromise; } finally { _silentSyncPromise = null; }
+  }
+
+  function startSilentImport() {
+    if (_isIsolatedCompany() || !isSilentImportEnabled()) return;
+    if (_silentImportTimer) clearInterval(_silentImportTimer);
+    _silentImportTimer = setInterval(() => { silentSync(); }, SILENT_IMPORT_MS);
+    if (_silentBootTimer) clearTimeout(_silentBootTimer);
+    _silentBootTimer = setTimeout(() => { silentSync(); }, SILENT_IMPORT_BOOT_DELAY_MS);
+  }
+
+  function stopSilentImport() {
+    if (_silentImportTimer) { clearInterval(_silentImportTimer); _silentImportTimer = null; }
+    if (_silentBootTimer) { clearTimeout(_silentBootTimer); _silentBootTimer = null; }
   }
 
   async function uploadBackupForStore(targetCode, targetStoreType, targetParentCode) {
@@ -1971,5 +2560,29 @@ const CloudService = (() => {
     getAutoSyncInterval,
     triggerSync,
     ensureBucket,
+    // Silent import + two-version rollback
+    getPreviousBackupPath,
+    isSilentImportEnabled,
+    setSilentImportEnabled,
+    startSilentImport,
+    stopSilentImport,
+    silentSync,
+    resolveCloudConflict,
+    undoSilentImport,
+    restorePreviousBackup,
+    markCloudBaseline,
+    prepareBackupForImport: _backupToDbPayload,
+    applyBackupSettings: _applyBackupSettings,
+    // Pure helpers exposed ONLY for the offline regression harness.
+    _internals: {
+      getBackupPath,
+      getPreviousBackupPath,
+      partPrefix: _partPrefix,
+      previousPartPrefix: _previousPartPrefix,
+      localChangedSinceBaseline: _localChangedSinceBaseline,
+      validateBackupIdentity: _validateBackupIdentity,
+      prepareBackupForImport: _backupToDbPayload,
+      excludedSettingKeys: _EXCLUDE_KEYS.slice(),
+    },
   };
 })();

@@ -168,6 +168,7 @@
           '<div class="ds-price-tools" id="dsPriceTools">' +
             '<button class="btn ds-price-btn" id="dsApplyMinPrice" type="button"><i class="fas fa-arrow-down"></i><span id="dsApplyMinPriceText">تطبيق نسبة الحد الادنى</span></button>' +
             '<button class="btn ds-price-btn" id="dsApplySellPrice" type="button"><i class="fas fa-tag"></i><span id="dsApplySellPriceText">تطبيق سعر البيع</span></button>' +
+            '<button class="btn ds-price-btn" id="dsOpenProductList" type="button"><i class="fas fa-list"></i><span id="dsOpenProductListText">قائمة المنتجات</span></button>' +
           '</div>' +
           '<div class="ds-rows" id="dsRows"></div>' +
           '<div class="ds-preview">' +
@@ -211,6 +212,12 @@
     $('dsReset').addEventListener('click', dsReset);
     $('dsApplyMinPrice').addEventListener('click', function () { dsApplyPrice('minPrice'); });
     $('dsApplySellPrice').addEventListener('click', function () { dsApplyPrice('sellPrice'); });
+    $('dsOpenProductList').addEventListener('click', function () {
+      dsClose();   // never stack two modal overlays
+      if (window.ProductListPanel && typeof window.ProductListPanel.open === 'function') {
+        window.ProductListPanel.open();
+      }
+    });
     overlay.addEventListener('mousedown', function (e) { if (e.target === overlay) dsClose(); });
 
     document.addEventListener('keydown', function (e) {
@@ -535,6 +542,12 @@
     if (minBtn) minBtn.title = T('display.applyMinPrice', 'تطبيق نسبة الحد الادنى');
     var sellBtn = $('dsApplySellPrice');
     if (sellBtn) sellBtn.title = T('display.applySellPrice', 'تطبيق سعر البيع');
+    setTxt('dsOpenProductListText', 'display.productList', 'قائمة المنتجات');
+    var listBtn = $('dsOpenProductList');
+    if (listBtn) listBtn.title = T('display.productList', 'قائمة المنتجات');
+    if (window.ProductListPanel && typeof window.ProductListPanel.refreshLabels === 'function') {
+      window.ProductListPanel.refreshLabels();
+    }
 
     DS_ITEMS.forEach(function (it) {
       var n = document.querySelector('[data-ds-name="' + it.key + '"]');

@@ -125,6 +125,14 @@
             </label>
             <span data-i18n="connection.autoBackup">النسخ الاحتياطي التلقائي</span>
           </div>
+          <div class="conn-auto-toggle">
+            <label class="switch">
+              <input type="checkbox" id="connSilentImport" onchange="connToggleSilentImport()">
+              <span class="slider"></span>
+            </label>
+            <span data-i18n="connection.silentImport">الاستيراد الصامت من السحابة</span>
+          </div>
+          <p class="conn-info-text" data-i18n="connection.silentImportDesc">عند تغيير النسخة السحابية، تُحدَّث بيانات هذا الجهاز بهدوء. إذا كانت لديك تغييرات لم تُرفع، لا تُستبدل بياناتك — يظهر إشعار صغير بثلاثة خيارات.</p>
           <div id="connAutoSyncSettings" style="display:none;">
             <div class="form-group">
               <label data-i18n="connection.backupInterval">الفترة (بالدقائق)</label>
@@ -144,8 +152,12 @@
             <button class="btn btn-danger" onclick="connDownloadBackup()" id="connDownloadBtn">
               <i class="fas fa-cloud-download-alt"></i> <span data-i18n="connection.restoreBtn">استرداد نسخة احتياطية</span>
             </button>
+            <button class="btn" onclick="connRestorePreviousBackup()" id="connRestorePreviousBtn">
+              <i class="fas fa-history"></i> <span data-i18n="connection.restorePreviousBtn">استعادة النسخة السابقة</span>
+            </button>
           </div>
           <div class="conn-sync-result" id="connSyncResult"></div>
+          <div class="conn-sync-result" id="connSilentStatus"></div>
           <div class="conn-last-sync" id="connLastSyncInfo"></div>
         </div>
       </div>

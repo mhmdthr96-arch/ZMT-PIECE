@@ -18,6 +18,7 @@ function init_connection() {
   const autoSync = localStorage.getItem('zmt_cloud_autosync') === '1';
   document.getElementById('connAutoSync').checked = autoSync;
   document.getElementById('connAutoSyncSettings').style.display = autoSync ? '' : 'none';
+  connInitSilentImport();
   const savedInterval = localStorage.getItem('zmt_cloud_autosync_interval');
   if (savedInterval) {
     const sel = document.getElementById('connSyncInterval');
@@ -619,6 +620,9 @@ function connLogout() {
   if (!confirm(t('connection.logoutConfirm'))) return;
   Auth.signOut();
   CloudService.stopAutoSync();
+  if (typeof CloudService.stopSilentImport === 'function') {
+    CloudService.stopSilentImport();
+  }
   if (typeof CloudService.stopCommandPolling === 'function') {
     CloudService.stopCommandPolling();
   }
@@ -773,35 +777,42 @@ async function connDownloadBackup() {
     const backup = await CloudService.downloadBackup();
     if (!backup || !backup.data) throw new Error(t('connection.backupEmpty'));
 
-    const dbData = backup.data.zmt_db || {};
-    const merged = {};
-    if (dbData.products) merged.products = dbData.products;
-    if (dbData.invoices) merged.invoices = dbData.invoices;
-    if (dbData.orders) merged.orders = dbData.orders;
-    merged.meta = {};
-    if (dbData.nextBarcode) merged.meta.nextBarcode = dbData.nextBarcode;
-    if (dbData.nextInvoiceCounter) merged.meta.nextInvoiceCounter = dbData.nextInvoiceCounter;
-    if (dbData.nextPaymentCounter) merged.meta.nextPaymentCounter = dbData.nextPaymentCounter;
-    if (backup.data.products) merged.products = backup.data.products;
-    if (backup.data.invoices) merged.invoices = backup.data.invoices;
-    if (backup.data.orders) merged.orders = backup.data.orders;
-    if (backup.data.meta) merged.meta = backup.data.meta;
-    if (backup.data.zmt_customers) merged.customers = backup.data.zmt_customers;
-    if (backup.data.zmt_suppliers) merged.suppliers = backup.data.zmt_suppliers;
-    if (backup.data.zmt_payments) merged.payments = backup.data.zmt_payments;
-    if (backup.data.zmt_returns) merged.returns = backup.data.zmt_returns;
-    if (backup.data.zmt_transfers) merged.transfers = backup.data.zmt_transfers;
-    if (backup.data.zmt_discounts) merged.discounts = backup.data.zmt_discounts;
-    if (backup.data.zmt_orders) merged.orders = backup.data.zmt_orders;
-    if (backup.data.zmt_companies) merged.companies = backup.data.zmt_companies;
-    if (backup.data.zmt_employees) merged.employees = backup.data.zmt_employees;
-    if (backup.data.zmt_attendance) merged.attendance = backup.data.zmt_attendance;
-    await DB.importAll(merged);
-
-    for (const [key, value] of Object.entries(backup.data)) {
-      if (key.startsWith('zmt_') && !['zmt_db', 'zmt_customers', 'zmt_suppliers', 'zmt_payments', 'zmt_returns', 'zmt_transfers', 'zmt_discounts', 'zmt_orders', 'zmt_companies', 'zmt_employees', 'zmt_attendance'].includes(key)) {
-        localStorage.setItem(key, typeof value === 'string' ? value : JSON.stringify(value));
+    // One shared mapper for manual restore AND silent import: no dataset can
+    // be handled by one path and forgotten by the other.
+    const merged = (typeof CloudService.prepareBackupForImport === 'function')
+      ? CloudService.prepareBackupForImport(backup)
+      : (() => {
+          const dbData = backup.data.zmt_db || {};
+          const m = {};
+          if (dbData.products) m.products = dbData.products;
+          if (dbData.invoices) m.invoices = dbData.invoices;
+          if (dbData.orders) m.orders = dbData.orders;
+          m.meta = {};
+          if (dbData.nextBarcode) m.meta.nextBarcode = dbData.nextBarcode;
+          if (dbData.nextInvoiceCounter) m.meta.nextInvoiceCounter = dbData.nextInvoiceCounter;
+          if (dbData.nextPaymentCounter) m.meta.nextPaymentCounter = dbData.nextPaymentCounter;
+          if (backup.data.meta) m.meta = backup.data.meta;
+          return m;
+        })();
+    // A manual restore is an import, not a new local edit: suppress its upload
+    // echo and acknowledge the cloud revision so silent sync stays quiet.
+    window.__zmtCloudImporting = true;
+    try {
+      await DB.importAll(merged);
+      if (typeof CloudService.applyBackupSettings === 'function') {
+        CloudService.applyBackupSettings(backup);
+      } else {
+        for (const [key, value] of Object.entries(backup.data)) {
+          if (key.startsWith('zmt_') && !['zmt_db', 'zmt_customers', 'zmt_suppliers', 'zmt_payments', 'zmt_returns', 'zmt_transfers', 'zmt_discounts', 'zmt_orders', 'zmt_companies', 'zmt_employees', 'zmt_attendance'].includes(key)) {
+            localStorage.setItem(key, typeof value === 'string' ? value : JSON.stringify(value));
+          }
+        }
       }
+    } finally {
+      window.__zmtCloudImporting = false;
+    }
+    if (typeof CloudService.markCloudBaseline === 'function') {
+      try { await CloudService.markCloudBaseline(); } catch (e) {}
     }
 
     result.innerHTML = `<span class="text-success">${t('connection.restoreSuccessMsg')}</span>`;
@@ -885,6 +896,99 @@ function connUpdateLastSync() {
     info.textContent = t('connection.lastSync') + d.toLocaleString('ar-EG-u-nu-latn');
   } else if (info) {
     info.textContent = '';
+  }
+}
+
+// ===== SILENT IMPORT / ROLLBACK =====
+function connInitSilentImport() {
+  const box = document.getElementById('connSilentImport');
+  if (box) {
+    const enabled = (typeof CloudService.isSilentImportEnabled === 'function')
+      ? CloudService.isSilentImportEnabled()
+      : localStorage.getItem('zmt_cloud_silent_import') !== '0';
+    box.checked = !!enabled;
+  }
+  connUpdateSilentStatus();
+  // init_connection() runs on every navigation to this page; bind once only.
+  if (!window.__zmtConnSilentBound) {
+    window.addEventListener('zmt:cloud-silent-status', connUpdateSilentStatus);
+    window.__zmtConnSilentBound = true;
+  }
+}
+
+function connToggleSilentImport() {
+  const box = document.getElementById('connSilentImport');
+  const result = document.getElementById('connSilentStatus');
+  const enabled = !!(box && box.checked);
+  if (typeof CloudService.setSilentImportEnabled === 'function') {
+    CloudService.setSilentImportEnabled(enabled);
+  } else {
+    localStorage.setItem('zmt_cloud_silent_import', enabled ? '1' : '0');
+  }
+  if (result) {
+    result.innerHTML = `<span class="text-success">${enabled
+      ? (t('connection.silentOn') || 'تم تفعيل الاستيراد الصامت')
+      : (t('connection.silentOff') || 'تم إيقاف الاستيراد الصامت')}</span>`;
+  }
+}
+
+function connUpdateSilentStatus() {
+  const el = document.getElementById('connSilentStatus');
+  if (!el) return;
+  const status = localStorage.getItem('zmt_cloud_silent_status') || '';
+  const last = localStorage.getItem('zmt_cloud_silent_last') || '';
+  if (!status || !last) {
+    el.textContent = t('connection.silentIdle') || 'لم تتم مزامنة استيراد بعد.';
+    return;
+  }
+  const map = {
+    imported: 'silentImported', conflict: 'silentConflict', kept_local: 'conflictKept',
+    previous_restored: 'previousRestored', undone: 'silentUndone', error: 'silentError',
+  };
+  const label = t('connection.' + (map[status] || 'silentIdle')) || status;
+  let when = '';
+  try { when = new Date(last).toLocaleString('ar-EG-u-nu-latn'); } catch (e) {}
+  el.textContent = label + (when ? ' (' + when + ')' : '');
+}
+
+async function connRestorePreviousBackup() {
+  const btn = document.getElementById('connRestorePreviousBtn');
+  const result = document.getElementById('connSyncResult');
+  if (!CloudService.isCloudConnected()) {
+    alert(t('connection.cloudRequired'));
+    return;
+  }
+  if (!Auth.hasStorePassword()) {
+    const input = await connPromptPassword(t('connection.enterStorePassword') || 'أدخل كلمة مرور المحل لاستعادة النسخة السابقة');
+    if (!input) return;
+    try {
+      const verified = await Auth.verifyCloudPassword(Auth.getUserCode(), input);
+      if (!verified) {
+        result.innerHTML = `<span class="text-danger">${t('connection.wrongPassword')}</span>`;
+        return;
+      }
+    } catch (e) {
+      result.innerHTML = `<span class="text-danger">${t('connection.verificationError')}${e.message}</span>`;
+      return;
+    }
+  }
+  if (btn) { btn.disabled = true; btn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> ${t('common.loading')}`; }
+  result.textContent = '';
+  try {
+    const r = await CloudService.restorePreviousBackup();
+    if (r && r.skipped) {
+      result.innerHTML = `<span class="text-warning">${r.reason === 'lan_sub'
+        ? (t('connection.lanSubUploadMsg') || 'هذا الجهاز فرعي (LAN)')
+        : (t('connection.noPrevious') || 'لا توجد نسخة سابقة')}</span>`;
+    } else {
+      result.innerHTML = `<span class="text-success">${t('connection.previousRestored') || 'تمت استعادة النسخة السابقة.'}</span>`;
+      connUpdateLastSync();
+      setTimeout(() => location.reload(), 1500);
+    }
+  } catch (e) {
+    result.innerHTML = `<span class="text-danger">${t('common.error')}: ${e.message}</span>`;
+  } finally {
+    if (btn) { btn.disabled = false; btn.innerHTML = `<i class="fas fa-history"></i> ${t('connection.restorePreviousBtn') || 'استعادة النسخة السابقة'}`; }
   }
 }
 

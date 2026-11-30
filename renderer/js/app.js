@@ -8938,6 +8938,7 @@ const LANG_ORDER = ['ar', 'en', 'fr', 'zh'];
       px: 'بكسل',
       reset: 'إعادة الضبط إلى الافتراضي', save: 'حفظ التغييرات',
       saved: 'تم حفظ التغييرات', dirty: 'تغييرات غير محفوظة',
+      productList: 'قائمة المنتجات',
     },
     en: {
       title: 'Display Settings', close: 'Close',
@@ -8955,6 +8956,7 @@ const LANG_ORDER = ['ar', 'en', 'fr', 'zh'];
       px: 'px',
       reset: 'Reset to defaults', save: 'Save changes',
       saved: 'Changes saved', dirty: 'Unsaved changes',
+      productList: 'Product list',
     },
     fr: {
       title: 'Paramètres d’affichage', close: 'Fermer',
@@ -8972,6 +8974,7 @@ const LANG_ORDER = ['ar', 'en', 'fr', 'zh'];
       px: 'px',
       reset: 'Réinitialiser les valeurs', save: 'Enregistrer les modifications',
       saved: 'Modifications enregistrées', dirty: 'Modifications non enregistrées',
+      productList: 'Liste des produits',
     },
     zh: {
       title: '显示设置', close: '关闭',
@@ -8989,12 +8992,143 @@ const LANG_ORDER = ['ar', 'en', 'fr', 'zh'];
       px: '像素',
       reset: '恢复默认设置', save: '保存更改',
       saved: '更改已保存', dirty: '未保存的更改',
+      productList: '产品列表',
     },
   };
   for (const lang in sets) {
     const base = LANG[lang];
     if (!base) continue;
     base.display = Object.assign({}, base.display || {}, sets[lang]);
+  }
+})();
+
+/* ---- Product list panel labels (search + inline price editing) ---------- */
+(function () {
+  const sets = {
+    ar: {
+      title: 'قائمة المنتجات', name: 'المنتج',
+      search: 'ابحث بالاسم أو المرجع أو المارك أو الباركود…',
+      count: 'منتجات: %n', empty: 'لا توجد منتجات',
+      manageFields: 'حقول الأسعار', unsaved: 'لديك تغييرات غير محفوظة.',
+      invalid: 'هناك قيم غير صالحة؛ لم يُحفظ أي تعديل.',
+      noChanges: 'لا توجد تغييرات للحفظ.',
+      saved: 'تم حفظ %n تعديلاً.', unavailable: 'قاعدة البيانات غير متاحة حالياً.'
+    },
+    en: {
+      title: 'Product list', name: 'Product',
+      search: 'Search by name, reference, mark or barcode…',
+      count: 'Products: %n', empty: 'No products found',
+      manageFields: 'Price fields', unsaved: 'You have unsaved changes.',
+      invalid: 'Some values are invalid; nothing was saved.',
+      noChanges: 'No changes to save.',
+      saved: 'Saved %n edit(s).', unavailable: 'Database is not available right now.'
+    },
+    fr: {
+      title: 'Liste des produits', name: 'Produit',
+      search: 'Rechercher par nom, référence, marque ou code-barres…',
+      count: 'Produits : %n', empty: 'Aucun produit',
+      manageFields: 'Champs de prix', unsaved: 'Vous avez des modifications non enregistrées.',
+      invalid: 'Certaines valeurs sont invalides ; rien n’a été enregistré.',
+      noChanges: 'Aucune modification à enregistrer.',
+      saved: '%n modification(s) enregistrée(s).', unavailable: 'Base de données indisponible.'
+    },
+    zh: {
+      title: '产品列表', name: '产品',
+      search: '按名称、参考号、商标或条码搜索…',
+      count: '产品：%n', empty: '没有产品',
+      manageFields: '价格字段', unsaved: '有未保存的更改。',
+      invalid: '部分数值无效；未保存任何更改。',
+      noChanges: '没有需要保存的更改。',
+      saved: '已保存 %n 项修改。', unavailable: '数据库当前不可用。'
+    },
+  };
+  for (const lang in sets) {
+    const base = LANG[lang];
+    if (!base) continue;
+    base.productList = Object.assign({}, base.productList || {}, sets[lang]);
+  }
+})();
+
+/* ---- Silent cloud import / rollback labels (four languages) ------------- */
+(function () {
+  const sets = {
+    ar: {
+      silentImport: 'الاستيراد الصامت من السحابة',
+      silentImportDesc: 'عند تغيير النسخة السحابية، تُحدَّث بيانات هذا الجهاز بهدوء. إذا كانت لديك تغييرات لم تُرفع، لا تُستبدل بياناتك — يظهر إشعار صغير بثلاثة خيارات.',
+      restorePreviousBtn: 'استعادة النسخة السابقة',
+      silentIdle: 'لم تتم مزامنة استيراد بعد.',
+      silentImported: 'تم تحديث البيانات من السحابة.',
+      silentConflict: 'السحابة تحتوي على نسخة أحدث وهذا الجهاز به تغييرات لم تُرفع.',
+      conflictKept: 'تم الإبقاء على البيانات الحالية.',
+      previousRestored: 'تمت استعادة النسخة السابقة.',
+      silentUndone: 'تم التراجع عن الاستيراد.',
+      silentError: 'تعذّر الاستيراد الصامت.',
+      silentOn: 'تم تفعيل الاستيراد الصامت.',
+      silentOff: 'تم إيقاف الاستيراد الصامت.',
+      noPrevious: 'لا توجد نسخة سابقة في السحابة.',
+      importCloud: 'استيراد السحابة', keepLocal: 'الإبقاء على الحالي',
+      restorePrev: 'استعادة النسخة السابقة', undo: 'تراجع',
+      cloudNoticeTitle: 'مزامنة السحابة',
+    },
+    en: {
+      silentImport: 'Silent cloud import',
+      silentImportDesc: 'When the cloud backup changes, this device updates quietly. If you have unsynced local changes, your data is never replaced — a small notice offers three choices.',
+      restorePreviousBtn: 'Restore previous version',
+      silentIdle: 'No import sync yet.',
+      silentImported: 'Data was updated from the cloud.',
+      silentConflict: 'The cloud has a newer version and this device has unsynced changes.',
+      conflictKept: 'Current local data was kept.',
+      previousRestored: 'The previous version was restored.',
+      silentUndone: 'Import was undone.',
+      silentError: 'Silent import failed.',
+      silentOn: 'Silent import enabled.',
+      silentOff: 'Silent import disabled.',
+      noPrevious: 'No previous version is available in the cloud.',
+      importCloud: 'Import cloud', keepLocal: 'Keep current',
+      restorePrev: 'Restore previous', undo: 'Undo',
+      cloudNoticeTitle: 'Cloud sync',
+    },
+    fr: {
+      silentImport: 'Import silencieux du cloud',
+      silentImportDesc: 'Lorsque la sauvegarde cloud change, cet appareil se met à jour discrètement. Si vous avez des modifications locales non synchronisées, vos données ne sont jamais remplacées — une petite notification propose trois choix.',
+      restorePreviousBtn: 'Restaurer la version précédente',
+      silentIdle: 'Aucune synchronisation d’import pour le moment.',
+      silentImported: 'Données mises à jour depuis le cloud.',
+      silentConflict: 'Le cloud contient une version plus récente et cet appareil a des modifications non synchronisées.',
+      conflictKept: 'Les données locales actuelles ont été conservées.',
+      previousRestored: 'La version précédente a été restaurée.',
+      silentUndone: 'Import annulé.',
+      silentError: 'Échec de l’import silencieux.',
+      silentOn: 'Import silencieux activé.',
+      silentOff: 'Import silencieux désactivé.',
+      noPrevious: 'Aucune version précédente dans le cloud.',
+      importCloud: 'Importer le cloud', keepLocal: 'Garder l’actuel',
+      restorePrev: 'Restaurer la précédente', undo: 'Annuler',
+      cloudNoticeTitle: 'Synchronisation cloud',
+    },
+    zh: {
+      silentImport: '静默云端导入',
+      silentImportDesc: '云端备份变化时，本机会静默更新。若本机有尚未上传的更改，绝不会覆盖您的数据——小型通知会提供三个选项。',
+      restorePreviousBtn: '恢复上一版本',
+      silentIdle: '尚无导入同步记录。',
+      silentImported: '数据已从云端更新。',
+      silentConflict: '云端有更新版本，而本机有未上传的更改。',
+      conflictKept: '已保留当前本机数据。',
+      previousRestored: '已恢复上一版本。',
+      silentUndone: '已撤销导入。',
+      silentError: '静默导入失败。',
+      silentOn: '已启用静默导入。',
+      silentOff: '已禁用静默导入。',
+      noPrevious: '云端没有上一版本。',
+      importCloud: '导入云端', keepLocal: '保留当前',
+      restorePrev: '恢复上一版本', undo: '撤销',
+      cloudNoticeTitle: '云同步',
+    },
+  };
+  for (const lang in sets) {
+    const base = LANG[lang];
+    if (!base) continue;
+    base.connection = Object.assign({}, base.connection || {}, sets[lang]);
   }
 })();
 
@@ -13419,9 +13553,89 @@ function applyConnectionText() {
 
 function setupConnectionStatus() {
   applyConnectionText();
-  window.addEventListener('online', applyConnectionText);
+  const onOnline = () => {
+    applyConnectionText();
+    // Reconnecting is the natural moment to retry a missed silent import.
+    if (!window.__standaloneQuickEntry && !window.__zmtCompanyIsolated &&
+        typeof CloudService !== 'undefined' && CloudService.isCloudConnected() &&
+        CloudService.isSilentImportEnabled && CloudService.isSilentImportEnabled()) {
+      setTimeout(() => CloudService.silentSync(), 1200);
+    }
+  };
+  window.addEventListener('online', onOnline);
   window.addEventListener('offline', applyConnectionText);
 }
+
+// ===== SMALL NON-BLOCKING CLOUD NOTICES (silent import / conflicts) =====
+// No alert(), confirm() or prompt(): the operator keeps working and can choose
+// later. Conflict notices stay until a choice is made; success notices fade.
+(function () {
+  function escText(v) {
+    return String(v == null ? '' : v)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+  function host() {
+    let el = document.getElementById('zmtCloudNotices');
+    if (el) return el;
+    if (!document.getElementById('zmtCloudNoticeStyle')) {
+      const s = document.createElement('style');
+      s.id = 'zmtCloudNoticeStyle';
+      s.textContent =
+        '#zmtCloudNotices{position:fixed;bottom:18px;left:18px;z-index:90000;display:flex;flex-direction:column;gap:8px;max-width:min(430px,92vw);font-family:inherit;direction:' +
+        (isRTL() ? 'rtl' : 'ltr') + '}' +
+        '.zmt-cloud-notice{background:var(--surface,#fff);color:var(--text,#1f2937);border:1px solid var(--silver-300,#d1d5db);border-radius:10px;box-shadow:0 12px 34px rgba(0,0,0,.2);padding:10px 12px;font-size:13px;line-height:1.55}' +
+        '.zmt-cloud-notice.is-conflict{border-color:#f59e0b;background:rgba(245,158,11,.08)}' +
+        '.zmt-cloud-notice.is-error{border-color:#dc2626;background:rgba(220,38,38,.07)}' +
+        '.zmt-cloud-notice .zcn-title{font-weight:700;margin-bottom:3px}' +
+        '.zmt-cloud-notice .zcn-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}' +
+        '.zmt-cloud-notice button{border:1px solid var(--silver-300,#d1d5db);background:var(--surface,#fff);color:inherit;border-radius:6px;padding:4px 8px;font-size:12px;cursor:pointer}' +
+        '.zmt-cloud-notice button:hover{border-color:#2563eb}';
+      document.head.appendChild(s);
+    }
+    el = document.createElement('div');
+    el.id = 'zmtCloudNotices';
+    document.body.appendChild(el);
+    el.addEventListener('click', async (e) => {
+      const b = e.target && e.target.closest ? e.target.closest('button[data-cloud-action]') : null;
+      if (!b || typeof CloudService === 'undefined') return;
+      const card = b.closest('.zmt-cloud-notice');
+      const action = b.getAttribute('data-cloud-action');
+      const token = card && card.getAttribute('data-token');
+      b.disabled = true;
+      try {
+        if (action === 'undo') await CloudService.undoSilentImport(token);
+        else await CloudService.resolveCloudConflict(action, token);
+      } finally {
+        if (card) card.remove();
+      }
+    });
+    return el;
+  }
+  window.addEventListener('zmt:cloud-notice', (ev) => {
+    const d = (ev && ev.detail) || {};
+    const box = host();
+    if (!box) return;
+    const card = document.createElement('div');
+    card.className = 'zmt-cloud-notice is-' + escText(d.kind || 'info');
+    if (d.conflictToken || d.undoToken) card.setAttribute('data-token', escText(d.conflictToken || d.undoToken));
+    const title = escText((typeof window.t === 'function' && window.t('connection.cloudNoticeTitle')) || 'مزامنة السحابة');
+    let html = '<div class="zcn-title"><i class="fas fa-cloud"></i> ' + title + '</div><div>' + escText(d.message) + '</div>';
+    const actions = [];
+    if (d.conflictToken) {
+      actions.push('<button type="button" data-cloud-action="import">' + escText((window.t && window.t('connection.importCloud')) || 'استيراد السحابة') + '</button>');
+      actions.push('<button type="button" data-cloud-action="keep">' + escText((window.t && window.t('connection.keepLocal')) || 'الإبقاء على الحالي') + '</button>');
+      actions.push('<button type="button" data-cloud-action="previous">' + escText((window.t && window.t('connection.restorePrev')) || 'استعادة النسخة السابقة') + '</button>');
+    }
+    if (d.undoToken) {
+      actions.push('<button type="button" data-cloud-action="undo">' + escText((window.t && window.t('connection.undo')) || 'تراجع') + '</button>');
+    }
+    if (actions.length) html += '<div class="zcn-actions">' + actions.join('') + '</div>';
+    card.innerHTML = html;
+    box.appendChild(card);
+    if (!d.conflictToken && !d.undoToken) setTimeout(() => card.remove(), 6500);
+  });
+})();
 
 // ===== PAGER CLASS =====
 /**
@@ -13896,7 +14110,10 @@ window.syncPreserveRefresh = function syncPreserveRefresh(opts) {
 function userLogout() {
   if (!confirm('هل تريد تسجيل الخروج؟')) return;
   Auth.signOut();
-  if (typeof CloudService !== 'undefined') CloudService.stopAutoSync();
+  if (typeof CloudService !== 'undefined') {
+    CloudService.stopAutoSync();
+    if (CloudService.stopSilentImport) CloudService.stopSilentImport();
+  }
   showLogin();
 }
 
@@ -14264,6 +14481,13 @@ async function bootApp() {
   if (_sharedServiceOwner && typeof LANSync !== 'undefined') {
     LANSync.hookDb();
     LANSync.start();
+  }
+
+  // Silent cloud import starts BEFORE command polling / auto upload so a fresh
+  // boot first notices a newer website backup, then keeps the live channels.
+  if (_sharedServiceOwner && typeof CloudService !== 'undefined' && CloudService.isCloudConnected() &&
+      CloudService.isSilentImportEnabled && CloudService.isSilentImportEnabled()) {
+    CloudService.startSilentImport();
   }
 
   // Initialize cloud command polling (website → desktop orders) on every boot

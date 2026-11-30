@@ -1030,6 +1030,14 @@ async function _ensureDefaultCompany() {
     // A company process is a local-only profile; the main instance owns cloud
     // sync so two companies can never write to the same remote store path.
     if (typeof window !== 'undefined' && window.__zmtCompanyIsolated) return;
+    // A silent import calls DB.importAll(); that write must NOT bump the local
+    // revision or echo back as an upload. Every real local edit does, which is
+    // what lets the silent importer detect a local/cloud conflict reliably.
+    if (typeof window !== 'undefined' && window.__zmtCloudImporting) return;
+    try {
+      const n = parseInt(localStorage.getItem('zmt_local_rev') || '0', 10) || 0;
+      localStorage.setItem('zmt_local_rev', String(n + 1));
+    } catch (e) {}
     if (typeof CloudService !== 'undefined' && CloudService.isCloudConnected() && CloudService.hasData() && localStorage.getItem('zmt_cloud_autosync') === '1') {
       CloudService.triggerSync();
     }
